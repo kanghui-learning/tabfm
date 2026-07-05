@@ -1793,7 +1793,10 @@ def _predict_step_pytorch(
 
   device = next(model.parameters()).device
 
-  X_t = torch.from_numpy(X_batch).to(device, dtype=torch.float32)
+  # Match the model's parameter dtype instead of hard-coding fp32, so a bf16-cast backbone runs
+  # end-to-end in bf16 (halves activation memory -> large/WIDE datasets fit a single GPU at full
+  # context). Backward-compatible: an fp32 model still gets fp32 inputs. [ttc: TabFMModel bf16]
+  X_t = torch.from_numpy(X_batch).to(device, dtype=next(model.parameters()).dtype)
   y_t = torch.from_numpy(y_batch).to(device)
   if y_t.dtype == torch.float64:
     y_t = y_t.to(torch.float32)
@@ -1819,7 +1822,7 @@ def _predict_step_pytorch(
   with torch.no_grad():
     out_t = model(X_t, y_t, train_size_t, cat_mask=cat_mask_t, d=d_t)
 
-  return out_t.cpu().numpy()
+  return out_t.float().cpu().numpy()  # bf16 -> fp32 before numpy (numpy has no bfloat16) [ttc: TabFMModel bf16]
 
 
 # ---------------------------------------------------------------------------
