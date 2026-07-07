@@ -100,6 +100,11 @@ class MultiheadAttention(nn.Module):
     self.query_ln = RMSNorm(self.hd)
     self.key_ln = RMSNorm(self.hd)
     self.per_dim_scale = nn.Parameter(torch.zeros(self.hd))
+    # Optional diagscale PEFT adapter (see peft.py): a per-(head,dim) query
+    # multiplier 1+delta, zero-init at injection time so it starts as a no-op.
+    # Plain None here (not a Parameter) so checkpoints load strict=True; the
+    # parameter only exists after peft.inject_diagscale.
+    self.diag_delta = None
 
   def forward(self, query, key, value, attn_mask=None, rope=None):
     b, tq, d = query.shape
@@ -117,6 +122,11 @@ class MultiheadAttention(nn.Module):
     # per-dim scale in float32 (softplus), then cast to compute dtype -- matches JAX PerDimScale.
     scale = 1.442695041 / math.sqrt(self.hd) * F.softplus(self.per_dim_scale.float())
     q = q * scale.to(q.dtype)
+    if self.diag_delta is not None:
+      # diagscale PEFT: diagonal similarity metric on the FINAL query (after
+      # RoPE/RMSNorm/per_dim_scale, before SDPA-at-scale-1.0), so that
+      # q̃·k = qᵀ diag(1+δ) k exactly. delta: [nhead, hd] broadcast over [B,T,N,D].
+      q = q * (1.0 + self.diag_delta).to(q.dtype)
     q, k, v = (z.transpose(1, 2) for z in (q, k, v))  # [B,N,T,D]
     # bf16 SDPA (flash already does the softmax in float32 internally).
     o = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=1.0)
