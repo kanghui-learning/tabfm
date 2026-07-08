@@ -112,6 +112,34 @@ class PeftTest(unittest.TestCase):
     with self.assertRaises(ValueError):
       peft.inject_diagscale(m, pattern=".")
 
+  def test_ia3_identity_and_selection(self):
+    m = _tiny_model()
+    x, y, train_size = _dummy_batch()
+    with torch.no_grad():
+      before = m(x, y, train_size)
+    selected = peft.select_trainable(m, mode="ia3", pattern=".", parts=("k", "v", "ff"))
+    with torch.no_grad():
+      after = m(x, y, train_size)
+    torch.testing.assert_close(before, after, rtol=0, atol=0)
+    n_attn = sum(1 for _, mod in m.named_modules() if isinstance(mod, MultiheadAttention))
+    # k + v per attention, ff per block (blocks == attentions in this model: every
+    # MultiheadAttentionBlock owns exactly one MultiheadAttention).
+    self.assertEqual(len(selected), 3 * n_attn)
+    for name, p in m.named_parameters():
+      is_ia3 = name.rsplit(".", 1)[-1] in ("ia3_delta_k", "ia3_delta_v", "ia3_delta_ff")
+      self.assertEqual(p.requires_grad, is_ia3, name)
+
+  def test_ia3_parts_subset_and_gradients(self):
+    m = _tiny_model()
+    selected = peft.select_trainable(m, mode="ia3", pattern=".", parts=("k", "v"))
+    names = [n for n, p in m.named_parameters() if p.requires_grad]
+    self.assertTrue(all(n.endswith((".ia3_delta_k", ".ia3_delta_v")) for n in names))
+    self.assertFalse(any(n.endswith(".ia3_delta_ff") for n in names))
+    x, y, train_size = _dummy_batch()
+    out = m(x, y, train_size)
+    out.square().mean().backward()
+    self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in selected))
+
   def test_state_dict_roundtrip_before_injection(self):
     """Checkpoint loading (strict) must be unaffected when nothing is injected."""
     m1, m2 = _tiny_model(seed=1), _tiny_model(seed=2)

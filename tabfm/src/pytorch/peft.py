@@ -30,6 +30,11 @@ Modes:
                query right before SDPA (after RoPE / q-RMSNorm /
                per_dim_scale; SDPA runs at scale=1.0), so it is literally a
                learned diagonal similarity metric: q̃·k = qᵀ diag(1+δ) k.
+    ia3        (IA)3 (Liu et al. 2022) baseline: 1+delta multipliers on keys /
+               values (post key_ln) and/or the FFN intermediate activation,
+               cfg["parts"] ⊆ {"k","v","ff"} (default all three). Same zero-init
+               delta convention as diagscale so lr/wd sweeps are comparable;
+               the k part is logit-equivalent to diagscale's q-side delta.
 
 Useful patterns (module names of the released TabFM v1.0.0):
     "."                  all 42 attention modules (53,760 delta params)
@@ -46,7 +51,7 @@ from typing import Any
 
 import torch
 
-from tabfm.src.pytorch.model import MultiheadAttention
+from tabfm.src.pytorch.model import MultiheadAttention, MultiheadAttentionBlock
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +74,47 @@ def inject_diagscale(model: torch.nn.Module, pattern: str) -> int:
     mod.diag_delta = torch.nn.Parameter(
         torch.zeros(mod.nhead, mod.hd, device=ref.device, dtype=torch.float32))
   return len(targets)
+
+
+def inject_ia3(model: torch.nn.Module, pattern: str, parts: tuple = ("k", "v", "ff")) -> int:
+  """(IA)3 (Liu et al. 2022) adapters as zero-init deltas: 1+delta multipliers on keys /
+  values ([nhead, hd], applied post key_ln — the metric-exact analog of diag_delta on q)
+  and/or the FFN intermediate activation ([dim_ff]). `pattern` matches module names;
+  `parts` selects which of k / v / ff to inject. Returns the number of injected tensors.
+
+  Zero-init deltas (rather than the paper's ones-init vectors) keep the multiplier
+  identity at start AND give AdamW weight decay the correct prior (pull toward the
+  pretrained model, not toward a zero function) — consistent with diagscale, so lr/wd
+  sweeps are directly comparable across the two adapter families.
+  """
+  rx = re.compile(pattern)
+  n = 0
+  if "k" in parts or "v" in parts:
+    for name, mod in model.named_modules():
+      if isinstance(mod, MultiheadAttention) and rx.search(name):
+        ref = mod.per_dim_scale
+        if "k" in parts:
+          if mod.ia3_delta_k is not None:
+            raise ValueError(f"ia3 (k) already injected at {name!r}")
+          mod.ia3_delta_k = torch.nn.Parameter(
+              torch.zeros(mod.nhead, mod.hd, device=ref.device, dtype=torch.float32))
+          n += 1
+        if "v" in parts:
+          if mod.ia3_delta_v is not None:
+            raise ValueError(f"ia3 (v) already injected at {name!r}")
+          mod.ia3_delta_v = torch.nn.Parameter(
+              torch.zeros(mod.nhead, mod.hd, device=ref.device, dtype=torch.float32))
+          n += 1
+  if "ff" in parts:
+    for name, mod in model.named_modules():
+      if isinstance(mod, MultiheadAttentionBlock) and rx.search(name):
+        if mod.ia3_delta_ff is not None:
+          raise ValueError(f"ia3 (ff) already injected at {name!r}")
+        ref = mod.linear2.weight
+        mod.ia3_delta_ff = torch.nn.Parameter(
+            torch.zeros(mod.linear2.in_features, device=ref.device, dtype=torch.float32))
+        n += 1
+  return n
 
 
 def select_trainable(
@@ -97,6 +143,20 @@ def select_trainable(
       raise ValueError(
           f"finetune_mode='diagscale' injected {n_injected} module(s) but selected 0 params")
     logger.info("finetune_mode=diagscale: injected %d attention module(s)", n_injected)
+  elif mode == "ia3":
+    parts = tuple(cfg.get("parts", ("k", "v", "ff")))
+    n_injected = inject_ia3(model, pattern=cfg.get("pattern", "."), parts=parts)
+    if n_injected == 0:
+      raise ValueError(f"finetune_mode='ia3' (cfg={cfg}) matched 0 modules")
+    selected = []
+    for name, param in model.named_parameters():  # re-enumerate: deltas now exist
+      train = any(name.endswith(f".ia3_delta_{p}") for p in ("k", "v", "ff"))
+      param.requires_grad_(train)
+      if train:
+        selected.append(param)
+    if not selected:
+      raise ValueError(f"finetune_mode='ia3' injected {n_injected} tensor(s) but selected 0 params")
+    logger.info("finetune_mode=ia3: injected %d tensor(s) (parts=%s)", n_injected, parts)
   elif mode == "regex":
     rx = re.compile(cfg["pattern"])
     selected = []
@@ -108,7 +168,7 @@ def select_trainable(
     if not selected:
       raise ValueError(f"finetune_mode='regex' (cfg={cfg}) selected 0 parameters")
   else:
-    raise ValueError(f"unknown finetune_mode {mode!r} (full | regex | diagscale)")
+    raise ValueError(f"unknown finetune_mode {mode!r} (full | regex | diagscale | ia3)")
 
   n_selected = sum(p.numel() for p in selected)
   msg = (f"finetune_mode={mode}: trainable {n_selected:,} / {n_total:,} params "

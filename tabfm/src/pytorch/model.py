@@ -105,6 +105,14 @@ class MultiheadAttention(nn.Module):
     # Plain None here (not a Parameter) so checkpoints load strict=True; the
     # parameter only exists after peft.inject_diagscale.
     self.diag_delta = None
+    # Optional (IA)3-style adapters (see peft.py, Liu et al. 2022): per-(head,dim)
+    # multipliers 1+delta on keys / values. Parametrized as zero-init deltas (not
+    # ones-init vectors) so weight decay pulls toward the pretrained identity,
+    # matching the diagscale convention. l_k is applied AFTER key_ln, mirroring
+    # diag_delta's post-norm placement, so its logit effect is exactly
+    # qᵀ diag(1+δ_k) k (T5, the original (IA)3 host, has no key norm).
+    self.ia3_delta_k = None
+    self.ia3_delta_v = None
 
   def forward(self, query, key, value, attn_mask=None, rope=None):
     b, tq, d = query.shape
@@ -127,6 +135,10 @@ class MultiheadAttention(nn.Module):
       # RoPE/RMSNorm/per_dim_scale, before SDPA-at-scale-1.0), so that
       # q̃·k = qᵀ diag(1+δ) k exactly. delta: [nhead, hd] broadcast over [B,T,N,D].
       q = q * (1.0 + self.diag_delta).to(q.dtype)
+    if self.ia3_delta_k is not None:
+      k = k * (1.0 + self.ia3_delta_k).to(k.dtype)
+    if self.ia3_delta_v is not None:
+      v = v * (1.0 + self.ia3_delta_v).to(v.dtype)
     q, k, v = (z.transpose(1, 2) for z in (q, k, v))  # [B,N,T,D]
     # bf16 SDPA (flash already does the softmax in float32 internally).
     o = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=1.0)
@@ -150,6 +162,9 @@ class MultiheadAttentionBlock(nn.Module):
       self.act = get_activation(activation)
     self.linear2 = nn.Linear(dim_ff, d_model)
     self.ffn_chunk_size = None  # set to an int to chunk the FFN over tokens
+    # Optional (IA)3 FFN adapter (see peft.py): 1+delta on the intermediate
+    # activation (after the swiglu gate product / nonlinearity, before linear2).
+    self.ia3_delta_ff = None
 
   def _ff_impl(self, x):
     xn = self.pre_ff_ln(x)
@@ -157,6 +172,8 @@ class MultiheadAttentionBlock(nn.Module):
       x = self.act(self.linear1_gate(xn)) * self.linear1(xn)
     else:
       x = self.act(self.linear1(xn))
+    if self.ia3_delta_ff is not None:
+      x = x * (1.0 + self.ia3_delta_ff).to(x.dtype)
     return self.post_ff_ln(self.linear2(x))
 
   def _ff(self, x):
