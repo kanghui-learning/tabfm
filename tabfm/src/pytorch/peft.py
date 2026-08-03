@@ -117,6 +117,23 @@ def inject_ia3(model: torch.nn.Module, pattern: str, parts: tuple = ("k", "v", "
   return n
 
 
+def inject_temp(model: torch.nn.Module, pattern: str) -> int:
+  """Register a zero-init temp_delta [nhead, 1] on every MultiheadAttention whose module
+  name matches `pattern`. Broadcasting over hd makes 1+temp a per-HEAD SCALAR query
+  multiplier = a uniform per-head attention-logit temperature (the rank-1 special case of
+  diag_delta). float32 (forward casts), zero-init no-op. Returns the number injected."""
+  rx = re.compile(pattern)
+  targets = [(n, m) for n, m in model.named_modules()
+             if isinstance(m, MultiheadAttention) and rx.search(n)]
+  for name, mod in targets:
+    if mod.temp_delta is not None:
+      raise ValueError(f"temp already injected at {name!r}")
+    ref = mod.per_dim_scale
+    mod.temp_delta = torch.nn.Parameter(
+        torch.zeros(mod.nhead, 1, device=ref.device, dtype=torch.float32))
+  return len(targets)
+
+
 def select_trainable(
     model: torch.nn.Module,
     mode: str = "full",
@@ -143,6 +160,48 @@ def select_trainable(
       raise ValueError(
           f"finetune_mode='diagscale' injected {n_injected} module(s) but selected 0 params")
     logger.info("finetune_mode=diagscale: injected %d attention module(s)", n_injected)
+  elif mode == "temp":
+    n_injected = inject_temp(model, pattern=cfg["pattern"])
+    if n_injected == 0:
+      raise ValueError(f"finetune_mode='temp' (cfg={cfg}) matched 0 MultiheadAttention modules")
+    selected = []
+    for name, param in model.named_parameters():  # re-enumerate: temps now exist
+      train = name.endswith(".temp_delta")
+      param.requires_grad_(train)
+      if train:
+        selected.append(param)
+    if not selected:
+      raise ValueError(f"finetune_mode='temp' injected {n_injected} module(s) but selected 0 params")
+    logger.info("finetune_mode=temp: injected %d per-head scalar temperature(s)", n_injected)
+  elif mode == "temp_diag":
+    n_t = inject_temp(model, pattern=cfg["pattern"])
+    n_d = inject_diagscale(model, pattern=cfg["pattern"])
+    if n_t == 0 or n_d == 0:
+      raise ValueError(f"finetune_mode='temp_diag' (cfg={cfg}) matched 0 modules (temp={n_t}, diag={n_d})")
+    selected = []
+    for name, param in model.named_parameters():
+      train = name.endswith(".temp_delta") or name.endswith(".diag_delta")
+      param.requires_grad_(train)
+      if train:
+        selected.append(param)
+    if not selected:
+      raise ValueError("finetune_mode='temp_diag' injected but selected 0 params")
+    logger.info("finetune_mode=temp_diag: injected temp+diag on %d module(s)", n_t)
+  elif mode == "diag_vff":
+    n_d = inject_diagscale(model, pattern=cfg["pattern"])
+    n_i = inject_ia3(model, pattern=cfg["pattern"], parts=("v", "ff"))
+    if n_d == 0 or n_i == 0:
+      raise ValueError(f"finetune_mode='diag_vff' (cfg={cfg}) matched 0 modules (diag={n_d}, ia3={n_i})")
+    selected = []
+    for name, param in model.named_parameters():
+      train = (name.endswith(".diag_delta") or name.endswith(".ia3_delta_v")
+               or name.endswith(".ia3_delta_ff"))
+      param.requires_grad_(train)
+      if train:
+        selected.append(param)
+    if not selected:
+      raise ValueError("finetune_mode='diag_vff' injected but selected 0 params")
+    logger.info("finetune_mode=diag_vff: injected diag(q)+v+ff (%d attn, %d ia3 tensors)", n_d, n_i)
   elif mode == "ia3":
     parts = tuple(cfg.get("parts", ("k", "v", "ff")))
     n_injected = inject_ia3(model, pattern=cfg.get("pattern", "."), parts=parts)
@@ -168,7 +227,8 @@ def select_trainable(
     if not selected:
       raise ValueError(f"finetune_mode='regex' (cfg={cfg}) selected 0 parameters")
   else:
-    raise ValueError(f"unknown finetune_mode {mode!r} (full | regex | diagscale | ia3)")
+    raise ValueError(f"unknown finetune_mode {mode!r} "
+                     "(full | regex | diagscale | ia3 | temp | temp_diag | diag_vff)")
 
   n_selected = sum(p.numel() for p in selected)
   msg = (f"finetune_mode={mode}: trainable {n_selected:,} / {n_total:,} params "

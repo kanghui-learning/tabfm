@@ -105,6 +105,10 @@ class MultiheadAttention(nn.Module):
     # Plain None here (not a Parameter) so checkpoints load strict=True; the
     # parameter only exists after peft.inject_diagscale.
     self.diag_delta = None
+    # Optional per-HEAD SCALAR temperature adapter (see peft.py inject_temp): a per-head
+    # query multiplier 1+temp of shape [nhead, 1], zero-init; broadcasting over hd makes it
+    # a uniform per-head attention-logit temperature. None until injected (strict-load safe).
+    self.temp_delta = None
     # Optional (IA)3-style adapters (see peft.py, Liu et al. 2022): per-(head,dim)
     # multipliers 1+delta on keys / values. Parametrized as zero-init deltas (not
     # ones-init vectors) so weight decay pulls toward the pretrained identity,
@@ -135,6 +139,10 @@ class MultiheadAttention(nn.Module):
       # RoPE/RMSNorm/per_dim_scale, before SDPA-at-scale-1.0), so that
       # q̃·k = qᵀ diag(1+δ) k exactly. delta: [nhead, hd] broadcast over [B,T,N,D].
       q = q * (1.0 + self.diag_delta).to(q.dtype)
+    if self.temp_delta is not None:
+      # per-head SCALAR temperature: [nhead,1] broadcasts over hd (peft.py inject_temp).
+      # Stacks multiplicatively with diag_delta when both present (finetune_mode=temp_diag).
+      q = q * (1.0 + self.temp_delta).to(q.dtype)
     if self.ia3_delta_k is not None:
       k = k * (1.0 + self.ia3_delta_k).to(k.dtype)
     if self.ia3_delta_v is not None:
